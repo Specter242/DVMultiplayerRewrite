@@ -1,0 +1,10 @@
+{
+  "Id": "0DvMpPreload",
+  "DisplayName": "Multiplayer Rewrite preloader",
+  "Author": "Specter242",
+  "Version": "0.0.1",
+  "ManagerVersion": "0.27.0",
+  "AssemblyName": "DvMp.Preload.dll",
+  "EntryMethod": "DvMp.Preload.Main.Load",
+  "DvMpCompatibility": "ClientOnly"
+}

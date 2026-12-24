@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Multiplayer's API assembly (MultiplayerAPI.dll 1.1.0.0, namespace MPAPI), built from the
+    upstream source so mods written against Multiplayer 0.1.16 load in DvMp (docs/design.md §13.2).
+
+    Derived from upstream MultiplayerAPI/MultiplayerAPI.csproj (github.com/AMacro/dv-multiplayer,
+    commit 1a5aeae, Apache License 2.0; see LICENSE-Multiplayer.txt and NOTICE). Changed for this
+    repository: the game, Unity and Unity Mod Manager references come from the game folder
+    ($(DvManagedDir)) instead of NuGet and a Directory.Build.targets; the NuGet packaging, signing,
+    copy and wiki steps are removed; the output goes to DvMp's build under mpapi/, which DvMp
+    loads only when Multiplayer itself is not installed. The assembly's name, version and source
+    are unchanged, so mods bind to it as to Multiplayer's copy.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>MultiplayerAPI</AssemblyName>
+    <RootNamespace>MPAPI</RootNamespace>
+    <Version>1.1.0.0</Version>
+    <InformationalVersion>1.1.0.0</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <OutputPath>$(MSBuildThisFileDirectory)../DvMp/bin/$(Configuration)/net48/mpapi/</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Remove="ReadMe.md" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+      <_Parameter1>Multiplayer</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+  <!-- TaskNetworkData reads Task's protected fields, as upstream: the game's assembly is publicized at compile time. -->
+  <ItemGroup>
+    <PackageReference Include="Krafs.Publicizer" Version="2.3.0">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <Publicize Include="Assembly-CSharp" IncludeCompilerGeneratedMembers="false" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- Game, Unity and loader assemblies are referenced in place and never copied. -->
+  <ItemGroup>
+    <Reference Include="UnityModManager" HintPath="$(DvModManagerDir)/UnityModManager.dll" Private="false" />
+    <Reference Include="Assembly-CSharp" HintPath="$(DvManagedDir)/Assembly-CSharp.dll" Private="false" />
+    <Reference Include="UnityEngine" HintPath="$(DvManagedDir)/UnityEngine.dll" Private="false" />
+    <Reference Include="UnityEngine.CoreModule" HintPath="$(DvManagedDir)/UnityEngine.CoreModule.dll" Private="false" />
+  </ItemGroup>
+
+</Project>

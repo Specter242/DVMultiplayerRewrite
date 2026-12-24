@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    DvMp's preloader, a second tiny mod (ID 0DvMpPreload, folder of the same name) that Unity
+    Mod Manager loads before almost every other mod, as 0HarmonyFix does. It only loads DvMp's
+    MultiplayerAPI.dll early, so mods that decide at their own load whether MPAPI exists
+    (DVSeasons) find it. DvMp still starts the layer. Built into DvMp's
+    output under preload/.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>DvMp.Preload</AssemblyName>
+    <RootNamespace>DvMp.Preload</RootNamespace>
+    <Version>0.0.1</Version>
+    <OutputPath>$(MSBuildThisFileDirectory)../DvMp/bin/$(Configuration)/net48/preload/</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="UnityModManager" HintPath="$(DvModManagerDir)/UnityModManager.dll" Private="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="Info.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

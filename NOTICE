@@ -1,0 +1,44 @@
+DVMultiplayerRewrite (DvMp)
+
+This product includes software from Multiplayer for Derail Valley
+(https://github.com/AMacro/dv-multiplayer, by Insprill, Macka, Morm and
+contributors), licensed under the Apache License, Version 2.0. The license
+text is in LICENSE-Multiplayer.txt.
+
+Files derived from Multiplayer, all from upstream commit 1a5aeae
+(MultiplayerAPI/ folder, the MPAPI interface other mods compile against):
+
+- src/MultiplayerAPI/MultiplayerAPI.cs
+  src/MultiplayerAPI/ReadMe.md
+  src/MultiplayerAPI/Interfaces/IClient.cs
+  src/MultiplayerAPI/Interfaces/IMultiplayerAPI.cs
+  src/MultiplayerAPI/Interfaces/INetId.cs
+  src/MultiplayerAPI/Interfaces/IPlayer.cs
+  src/MultiplayerAPI/Interfaces/IServer.cs
+  src/MultiplayerAPI/Interfaces/Packets/IPacket.cs
+  src/MultiplayerAPI/Interfaces/Packets/ISerializablePacket.cs
+  src/MultiplayerAPI/Types/MultiplayerCompatibility.cs
+  src/MultiplayerAPI/Types/PacketHandler.cs
+  src/MultiplayerAPI/Types/TaskNetworkDataType.cs
+  src/MultiplayerAPI/Util/BinaryReaderWriterExtensions.cs
+  Copied unchanged.
+
+- src/MultiplayerAPI/MultiplayerAPI.csproj
+  Changed: derived from upstream MultiplayerAPI/MultiplayerAPI.csproj. The
+  game, Unity and Unity Mod Manager references come from the game folder
+  instead of NuGet; the NuGet packaging, signing, copy and documentation
+  steps are removed; the output goes to DvMp's build under mpapi/. The
+  assembly name (MultiplayerAPI), version (1.1.0.0) and InternalsVisibleTo
+  are kept.
+
+DvMp's implementation of that interface (src/DvMp.Mpapi, and
+src/DvMp.Core/Mpapi) is DvMp's own code, written with Multiplayer's
+behavior as a reference; it copies no Multiplayer code. Its packet format
+follows LiteNetLib's NetSerializer (MIT, https://github.com/RevenantX/LiteNetLib)
+so mods' packet types behave as they do under Multiplayer; it is written for
+DvMp and copies no LiteNetLib code.
+
+The mod ships LiteNetLib 1.3.1 (LiteNetLib.dll, from NuGet, unchanged;
+https://github.com/RevenantX/LiteNetLib, commit f57b9ea), Copyright (c)
+2020 Ruslan Pyrch, under the MIT License. The license text is in
+LICENSE-LiteNetLib.txt.
