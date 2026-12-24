@@ -80,11 +80,24 @@ namespace DvMp.Core.Replication
         /// </summary>
         public float WheelsHealth = -1, MechanicalHealth = -1, ElectricalHealth = -1;
 
+        /// <summary>
+        /// The state is whole, as its owner captured it for a handoff: an empty reservoir is empty.
+        /// Else (a car whose owner was lost before its first full state) the fields below mean nothing.
+        /// </summary>
+        public bool Complete;
+
         /// <summary>Auxiliary and control reservoir pressures (bar), which the game keeps outside its sim state; handoff only.</summary>
         public float AuxReservoir, ControlReservoir;
 
         /// <summary>The game's per-car save data (simulation, brakes, damage) as JSON; handoff only.</summary>
         public string SimState;
+
+        /// <summary>
+        /// What the game's own save leaves out of a running engine (its speed, torque, steam chest,
+        /// cylinder heat), packed by the game side; handoff only, null for none. Without it every
+        /// change of owner dropped a diesel to idle and gave a steam engine cold cylinders.
+        /// </summary>
+        public byte[] EngineState;
 
         public float[] Controls;
 
@@ -93,6 +106,15 @@ namespace DvMp.Core.Replication
 
         /// <summary>The newest input the old owner applied from each player; handoff only.</summary>
         public System.Collections.Generic.List<(byte player, uint seq)> ControlAcks;
+
+        /// <summary>
+        /// Who holds down each control that springs back (a horn), as control and player; handoff
+        /// only, so it is let go when that player leaves, whoever owns the car by then.
+        /// </summary>
+        public System.Collections.Generic.List<(ushort index, byte player)> ControlHolders;
+
+        /// <summary>The largest engine state accepted (bytes); a steam engine's is a few thousand.</summary>
+        public const int MaxEngineState = 256 * 1024;
 
         public CarState Clone() => (CarState)MemberwiseClone();
 
@@ -118,9 +140,11 @@ namespace DvMp.Core.Replication
             w.Bool(full);
             if (full)
             {
+                w.Bool(Complete);
                 w.Float(AuxReservoir);
                 w.Float(ControlReservoir);
                 w.String(SimState);
+                w.Blob(EngineState ?? System.Array.Empty<byte>());
                 w.UInt(ControlLayout);
                 var controls = Controls ?? System.Array.Empty<float>();
                 w.UShort((ushort)controls.Length);
@@ -134,6 +158,13 @@ namespace DvMp.Core.Replication
                 {
                     w.Byte(player);
                     w.UInt(seq);
+                }
+                var holders = ControlHolders ?? new System.Collections.Generic.List<(ushort, byte)>();
+                w.UShort((ushort)holders.Count);
+                foreach (var (index, player) in holders)
+                {
+                    w.UShort(index);
+                    w.Byte(player);
                 }
             }
         }
@@ -162,9 +193,12 @@ namespace DvMp.Core.Replication
             };
             if (r.Bool())
             {
+                s.Complete = r.Bool();
                 s.AuxReservoir = r.Float();
                 s.ControlReservoir = r.Float();
                 s.SimState = r.String();
+                var engine = r.Blob(MaxEngineState);
+                s.EngineState = engine.Length > 0 ? engine : null;
                 s.ControlLayout = r.UInt();
                 int n = r.Count(4096);
                 s.Controls = new float[n];
@@ -178,6 +212,12 @@ namespace DvMp.Core.Replication
                 {
                     s.ControlAcks.Add((r.Byte(), r.UInt()));
                 }
+                int holders = r.Count(4096);
+                s.ControlHolders = new System.Collections.Generic.List<(ushort, byte)>(holders);
+                for (int i = 0; i < holders; i++)
+                {
+                    s.ControlHolders.Add((r.UShort(), r.Byte()));
+                }
             }
             return s;
         }
@@ -190,8 +230,10 @@ namespace DvMp.Core.Replication
         {
             var s = b.Clone();
             s.SimState = null;
+            s.EngineState = null;
             s.Controls = null;
             s.ControlAcks = null;
+            s.ControlHolders = null;
             s.MainReservoir = a.MainReservoir + (b.MainReservoir - a.MainReservoir) * t;
             s.Rear = Bogie(a.Rear, b.Rear, t);
             s.Front = Bogie(a.Front, b.Front, t);
@@ -210,8 +252,10 @@ namespace DvMp.Core.Replication
         {
             var s = a.Clone();
             s.SimState = null;
+            s.EngineState = null;
             s.Controls = null;
             s.ControlAcks = null;
+            s.ControlHolders = null;
             s.Position = a.Position + a.Velocity * seconds;
             // Along track, the span moves by speed in the bogie's travel direction; the game adapter
             // clamps or crosses track ends when it applies the span.

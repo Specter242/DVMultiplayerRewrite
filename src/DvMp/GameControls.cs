@@ -19,12 +19,23 @@ namespace DvMp
             InteriorControlsManager.ControlType.DynamicBrake,
         };
 
+        /// <summary>Controls that are on only while held (<see cref="IControlWorld.IsMomentary"/>).</summary>
+        private static readonly InteriorControlsManager.ControlType[] HeldTypes =
+        {
+            InteriorControlsManager.ControlType.Horn,
+            InteriorControlsManager.ControlType.StarterControl,
+            InteriorControlsManager.ControlType.FuelCutoff,
+        };
+
         /// <summary>One control: how to read it and how to set it for the session.</summary>
         private sealed class Entry
         {
             public string Name;
             public Func<float> Get;
             public Action<float> Set;
+
+            /// <summary>Sets it on a car taken over, where setting it would do something anew; null: <see cref="Set"/>.</summary>
+            public Action<float> Restore;
         }
 
         private sealed class CarControls
@@ -32,9 +43,19 @@ namespace DvMp
             public TrainCar Car;
             public readonly List<Entry> Entries = new List<Entry>();
             public Port[] Readouts = Array.Empty<Port>();
-            /// <summary>The traction feeder whose wheel speed turns the drivers, and its control (an external input; -1: none).</summary>
+
+            /// <summary>Readouts a follower works out itself, smoother than they can be sent (a steam engine's crank and beats).</summary>
+            public HashSet<int> Worked = new HashSet<int>();
+
+            /// <summary>The traction feeder whose wheel speed turns the drivers, and its readout (-1: none).</summary>
             public DV.Simulation.Ports.TractionPortsFeeder Traction;
             public int WheelRpm = -1;
+            public Slip Slip;
+            public readonly List<Crank> Cranks = new List<Crank>();
+            public readonly HashSet<int> Impulses = new HashSet<int>();
+            public readonly List<Port> ImpulsePorts = new List<Port>();
+            /// <summary>Controls on only while held, and where each stands let go.</summary>
+            public readonly Dictionary<int, float> Momentary = new Dictionary<int, float>();
             /// <summary>FNV-1a of the control and readout names in index order (<see cref="IControlWorld.Layout"/>).</summary>
             public uint Layout;
             public HashSet<int> Drive = new HashSet<int>();
@@ -43,9 +64,37 @@ namespace DvMp
             public int Count => Entries.Count;
         }
 
+        /// <summary>A followed loco's wheels as its owner has them.</summary>
+        internal sealed class Slip
+        {
+            public const int Count = 3;
+            public uint Car;
+            public DV.Wheels.WheelslipController Slipping;
+            public DV.Wheels.AdhesionController Sliding;
+            public float Wheelslip, MaxRpm, Slide;
+            public bool Known;
+        }
+
+        /// <summary>A followed steam engine, whose crank and beats are worked out here (<see cref="Core.Replication.SteamCrank"/>).</summary>
+        private sealed class Crank
+        {
+            public ReciprocatingSteamEngine Engine;
+        }
+
+        private static readonly Dictionary<object, Slip> Slips = new Dictionary<object, Slip>();
+        private static readonly HarmonyLib.AccessTools.FieldRef<ReciprocatingSteamEngine, float> CrankRotation =
+            HarmonyLib.AccessTools.FieldRefAccess<ReciprocatingSteamEngine, float>("crankRotation");
+
+        /// <summary>The owner's wheelslip and slide for a followed loco's controller; false when they are this game's own.</summary>
+        internal static bool OwnersSlip(object controller, out Slip slip) =>
+            Slips.TryGetValue(controller, out slip) && slip.Known && SessionMenu.Live && Runner.Instance?.World?.IsSimulated(slip.Car) == false;
+
         private readonly GameWorld world;
         private readonly Dictionary<uint, CarControls> cars = new Dictionary<uint, CarControls>();
         private bool applying;
+
+        /// <summary>The control being set for the session: that it changes is no news, unlike what it sets off.</summary>
+        private (uint car, int index) setting = (0, -1);
 
         public GameControls(GameWorld world)
         {
@@ -53,6 +102,11 @@ namespace DvMp
         }
 
         public event Action<uint, int, float> LocalControl;
+
+        public event Action<uint> ReadoutEdge;
+
+        /// <summary>The state of a car just taken over is being set: nothing is done anew.</summary>
+        private bool restoring;
 
         /// <summary>
         /// A car's controls: its external-input ports (levers, switches, buttons), its fuses and its
@@ -87,7 +141,10 @@ namespace DvMp
             c = new CarControls { Car = car };
             if (flow != null)
             {
-                var inputs = flow.AllPorts.Where(p => p.type == PortType.EXTERNAL_IN).OrderBy(p => p.id, StringComparer.Ordinal).ToArray();
+                GameEngineState.Prepare(flow);
+                var fed = Fed(car);
+                var impulses = ImpulsePorts(car, flow);
+                var inputs = flow.AllPorts.Where(p => p.type == PortType.EXTERNAL_IN && !fed.Contains(p.id)).OrderBy(p => p.id, StringComparer.Ordinal).ToArray();
                 var overrider = car.SimController.controlsOverrider;
                 if (overrider != null)
                 {
@@ -100,23 +157,88 @@ namespace DvMp
                             c.Drive.Add(index);
                         }
                     }
+                    foreach (var type in HeldTypes)
+                    {
+                        var control = overrider.GetControl(type);
+                        int index = control != null ? Array.FindIndex(inputs, p => p.id == control.portId) : -1;
+                        if (index >= 0)
+                        {
+                            // HornControl.Set and Horn.Tick: such a lever rests in the middle and sounds pushed either way.
+                            c.Momentary[index] = control is DV.Simulation.Controllers.HornControl horn && !horn.neutralAt0 ? 0.5f : 0;
+                        }
+                    }
                 }
-                var damageFed = DamageFed(car);
+                foreach (var handcar in flow.OrderedSimComps.OfType<HandcarDrive>())
+                {
+                    int index = Array.IndexOf(inputs, handcar.handleEngagedExtIn);
+                    if (index >= 0)
+                    {
+                        c.Momentary[index] = 0;
+                    }
+                }
+                foreach (var points in flow.OrderedSimComps.OfType<ManualOilingPoints>())
+                {
+                    foreach (var point in points.oilingPoints)
+                    {
+                        int index = Array.IndexOf(inputs, point.refillExtIn);
+                        if (index >= 0)
+                        {
+                            c.Momentary[index] = 0;
+                        }
+                    }
+                }
                 foreach (var port in inputs)
                 {
                     int index = c.Entries.Count;
-                    Add(c, port.id, () => port.Value, v => port.ExternalValueUpdate(v));
-                    // The damage model writes its health ports every frame from the car's health,
-                    // which a follower takes from the owner: nobody's input there.
-                    Action<float> handler = damageFed.Contains(port.id)
-                        ? v =>
+                    bool impulse = impulses.Contains(port);
+                    if (!impulse)
+                    {
+                        Add(c, port.id, () => port.Value, v => port.ExternalValueUpdate(v));
+                    }
+                    else
+                    {
+                        Add(c, port.id, () => 0, v =>
                         {
-                            if (world.IsSimulated(id))
+                            if (port.Value == v)
                             {
-                                Raise(id, index, v);
+                                // Not every one goes back to 0 by itself (the lubricator's request).
+                                port.ExternalValueUpdate(0);
                             }
+                            port.ExternalValueUpdate(v);
+                        });
+                        c.Impulses.Add(index);
+                        c.ImpulsePorts.Add(port);
+                    }
+                    Action<float> handler = v =>
+                    {
+                        // The owner's own simulation takes these every tick (fuel, sand, water).
+                        if (!impulse || !world.IsSimulated(id))
+                        {
+                            Raise(id, index, v);
                         }
-                        : (Action<float>)(v => Raise(id, index, v));
+                    };
+                    port.ValueUpdatedInternally += handler;
+                    c.Unhook.Add(() => port.ValueUpdatedInternally -= handler);
+                }
+                // A paid fee clears the loco's environment damage, on whichever game it was paid.
+                foreach (var port in EnvironmentDamage(car, flow))
+                {
+                    int index = c.Entries.Count;
+                    Add(c, "clear " + port.id, () => 0, v =>
+                    {
+                        if (v != 0)
+                        {
+                            port.ExternalValueUpdate(0);
+                        }
+                    });
+                    c.Impulses.Add(index);
+                    Action<float> handler = v =>
+                    {
+                        if (v == 0 && !world.IsSimulated(id))
+                        {
+                            Raise(id, index, 1);
+                        }
+                    };
                     port.ValueUpdatedInternally += handler;
                     c.Unhook.Add(() => port.ValueUpdatedInternally -= handler);
                 }
@@ -136,13 +258,48 @@ namespace DvMp
                 }
                 // A chuff event plays its sound from the exhaust pressure, chuff frequency and
                 // cylinder water ports as they stand (ChuffClipsSimReader.OnChuff): set it last.
-                c.Readouts = flow.AllPorts.Where(p => p.type != PortType.EXTERNAL_IN)
+                c.Readouts = flow.AllPorts.Where(p => p.type != PortType.EXTERNAL_IN || fed.Contains(p.id))
                     .OrderBy(p => p.id.EndsWith(".CHUFF_EVENT", StringComparison.Ordinal))
                     .ThenBy(p => p.id, StringComparer.Ordinal).ToArray();
+                // Followers hear a horn or whistle from its readout: a short pull could begin and end between two of them.
+                foreach (var port in c.Readouts.Where(p => p.id.EndsWith(".HORN", StringComparison.Ordinal) || p.id.EndsWith(".WHISTLE_FLOW_NORMALIZED", StringComparison.Ordinal)))
+                {
+                    bool sounding = port.Value > SoundingFrom;
+                    Action<float> onSound = v =>
+                    {
+                        if (sounding != v > SoundingFrom)
+                        {
+                            sounding = !sounding;
+                            ReadoutEdge?.Invoke(id);
+                        }
+                    };
+                    port.ValueUpdatedInternally += onSound;
+                    c.Unhook.Add(() => port.ValueUpdatedInternally -= onSound);
+                }
                 c.Traction = car.SimController?.tractionPortsFeeder;
                 if (c.Traction != null && !string.IsNullOrEmpty(c.Traction.wheelRpmPortId))
                 {
-                    c.WheelRpm = Array.FindIndex(inputs, p => p.id == c.Traction.wheelRpmPortId);
+                    c.WheelRpm = Array.FindIndex(c.Readouts, p => p.id == c.Traction.wheelRpmPortId);
+                }
+                foreach (var engine in flow.OrderedSimComps.OfType<ReciprocatingSteamEngine>())
+                {
+                    c.Cranks.Add(new Crank { Engine = engine });
+                    foreach (var port in new[] { engine.crankRotationReadOut, engine.chuffEventReadOut, engine.cylindersInletValveOpen })
+                    {
+                        c.Worked.Add(Array.IndexOf(c.Readouts, port));
+                    }
+                }
+                if (c.Readouts.Length > 0)
+                {
+                    c.Slip = new Slip { Car = id, Slipping = car.SimController.wheelslipController, Sliding = car.adhesionController };
+                    foreach (var controller in new object[] { c.Slip.Slipping, c.Slip.Sliding })
+                    {
+                        if (controller != null)
+                        {
+                            Slips[controller] = c.Slip;
+                            c.Unhook.Add(() => Slips.Remove(controller));
+                        }
+                    }
                 }
             }
             var brakes = car.brakeSystem;
@@ -187,6 +344,7 @@ namespace DvMp
                         pulls = n;
                     }
                 });
+                c.Entries[bleed].Restore = v => pulls = (int)v;
                 Action onPull = () =>
                 {
                     if (!pulling)
@@ -232,7 +390,7 @@ namespace DvMp
                         continue;
                     }
                     int index = c.Entries.Count;
-                    Add(c, (cable == mu.FrontCable ? "front" : "rear") + " MU", () => cable.IsConnected ? 1 : 0, v => SetCable(cable, coupler, v > 0.5f));
+                    Add(c, (cable == mu.FrontCable ? "front" : "rear") + " MU", () => cable.IsConnected ? 1 : 0, v => SetCable(cable, coupler, v > 0.5f, keepLevers: restoring || !world.IsSimulated(id)));
                     Action<bool, bool> handler = (connected, playAudio) => Raise(id, index, connected ? 1 : 0);
                     cable.ConnectionChanged += handler;
                     c.Unhook.Add(() => cable.ConnectionChanged -= handler);
@@ -272,8 +430,15 @@ namespace DvMp
             }
         }
 
-        /// <summary>Plugs or unplugs a multiple-unit cable, to the coupled loco's cable on the facing end.</summary>
-        private static void SetCable(DV.MultipleUnit.MultipleUnitCable cable, Coupler coupler, bool connected)
+        /// <summary>A horn or whistle sounds above this.</summary>
+        private const float SoundingFrom = 0.01f;
+
+        /// <summary>
+        /// Plugs or unplugs a multiple-unit cable, to the coupled loco's cable on the facing end.
+        /// Joining one puts both locos' levers to rest. <paramref name="keepLevers"/>: the cable was
+        /// joined long ago and only this game had not heard; its levers are as their owner has them.
+        /// </summary>
+        private static void SetCable(DV.MultipleUnit.MultipleUnitCable cable, Coupler coupler, bool connected, bool keepLevers)
         {
             if (!connected)
             {
@@ -292,7 +457,39 @@ namespace DvMp
             var otherCable = other.isFrontCoupler ? otherModule.FrontCable : otherModule.RearCable;
             if (otherCable != null && !otherCable.IsConnected)
             {
+                // This loco's last: joined now, each lever moves the other's, and the other loco's
+                // values may still be old ones.
+                var levers = keepLevers ? Levers(otherCable).Concat(Levers(cable)).Select(p => (port: p, value: p.Value)).ToList() : null;
                 cable.Connect(otherCable, true);
+                if (levers != null)
+                {
+                    foreach (var (port, value) in levers)
+                    {
+                        port.ExternalValueUpdate(value);
+                    }
+                }
+            }
+        }
+
+        /// <summary>The ports <see cref="DV.MultipleUnit.MultipleUnitCable.Connect"/> writes on a loco.</summary>
+        private static IEnumerable<Port> Levers(DV.MultipleUnit.MultipleUnitCable cable)
+        {
+            var sim = cable.muModule?.train?.SimController;
+            var overrider = sim?.controlsOverrider;
+            if (overrider == null || sim.simFlow == null)
+            {
+                yield break;
+            }
+            foreach (var control in new DV.Simulation.Controllers.OverridableBaseControl[]
+            {
+                overrider.Throttle, overrider.DynamicBrake, overrider.Reverser, overrider.Sander,
+                overrider.HeadlightsFront, overrider.HeadlightsRear, overrider.Brake, overrider.IndependentBrake,
+            })
+            {
+                if (control != null && !string.IsNullOrEmpty(control.portId) && sim.simFlow.TryGetPort(control.portId, out var port))
+                {
+                    yield return port;
+                }
             }
         }
 
@@ -326,29 +523,128 @@ namespace DvMp
             }
         }
 
-        /// <summary>The input ports the car's damage model writes (its health states).</summary>
-        private static HashSet<string> DamageFed(TrainCar car)
+        /// <summary>
+        /// The input ports the car's own machinery writes, not a player: they are its owner's to
+        /// tell, like any readout. As controls each went out reliably to everyone as often as it
+        /// changed, which for the wheels' speed is always, and a follower's own copy of the machinery
+        /// (its compressor, a door under water) sent the owner input nobody had made.
+        /// </summary>
+        private static HashSet<string> Fed(TrainCar car)
         {
             var ids = new HashSet<string>(StringComparer.Ordinal);
-            var damage = car.GetComponent<DV.Damage.DamageController>();
-            if (damage != null)
+            void Feeds(params string[] ports)
             {
-                foreach (var list in new[] { damage.bodyHealthStateExternalInPortIds, damage.mechanicalPTHealthStateExternalInPortIds, damage.electricalPTHealthStateExternalInPortIds })
+                foreach (var portId in ports ?? Array.Empty<string>())
                 {
-                    foreach (var portId in list ?? Array.Empty<string>())
+                    if (!string.IsNullOrEmpty(portId))
                     {
                         ids.Add(portId);
                     }
                 }
             }
+            var sim = car.SimController;
+            if (sim.tractionPortsFeeder != null)
+            {
+                Feeds(sim.tractionPortsFeeder.forwardSpeedPortId, sim.tractionPortsFeeder.wheelRpmPortId, sim.tractionPortsFeeder.wheelSpeedKmhPortId);
+            }
+            if (sim.compressor != null)
+            {
+                Feeds(sim.compressor.activationSignalExtInPortId, sim.compressor.compressorHealthStatePortId, sim.compressor.mainResPressureNormalizedPortId);
+            }
+            foreach (var slugs in car.GetComponentsInChildren<LocoSim.DVExtensions.Slugs.SlugsPowerProviderModule>(true))
+            {
+                Feeds(slugs.slugsEffectiveResistancePortId, slugs.slugsTotalAmpsPortId);
+            }
+            foreach (var slug in car.GetComponentsInChildren<LocoSim.DVExtensions.Slugs.SlugModule>(true))
+            {
+                Feeds(slug.appliedVoltagePortId);
+            }
+            foreach (var water in car.GetComponentsInChildren<DV.Simulation.Ports.WaterDetectorPortFeeder>(true))
+            {
+                Feeds(water.statePortId);
+            }
+            foreach (var damager in car.GetComponentsInChildren<DV.Simulation.Controllers.EnvironmentDamager>(true))
+            {
+                Feeds(damager.damagerPortId);
+            }
+            foreach (var boiler in car.GetComponentsInChildren<DV.Simulation.Controllers.BoilerSimController>(true))
+            {
+                Feeds(boiler.anglePortId);
+            }
+            if (sim.broadcastPortController != null)
+            {
+                Feeds((sim.broadcastPortController.consumers ?? Array.Empty<DV.Simulation.Controllers.BroadcastPortValueConsumer>())
+                    .Where(b => b != null).Select(b => b.consumerPortId).ToArray());
+            }
+            var damage = car.GetComponent<DV.Damage.DamageController>();
+            if (damage != null)
+            {
+                foreach (var list in new[] { damage.bodyHealthStateExternalInPortIds, damage.mechanicalPTHealthStateExternalInPortIds, damage.electricalPTHealthStateExternalInPortIds,
+                    damage.mechanicalPTOffExternalInPortIds, damage.electricalPTOffExternalInPortIds })
+                {
+                    Feeds(list);
+                }
+            }
             return ids;
+        }
+
+        private static IEnumerable<Port> EnvironmentDamage(TrainCar car, SimulationFlow flow)
+        {
+            var ids = new HashSet<string>(car.GetComponentsInChildren<DV.Simulation.Controllers.EnvironmentDamager>(true)
+                .Select(d => d.damagerPortId).Where(p => !string.IsNullOrEmpty(p)), StringComparer.Ordinal);
+            return flow.AllPorts.Where(p => p.type == PortType.EXTERNAL_IN && ids.Contains(p.id)).OrderBy(p => p.id, StringComparer.Ordinal).ToArray();
+        }
+
+        /// <summary>Input ports that take an amount or a request and go back to 0 (<see cref="IControlWorld.IsImpulse"/>).</summary>
+        internal static HashSet<Port> ImpulsePorts(TrainCar car, SimulationFlow flow)
+        {
+            var ports = new HashSet<Port>();
+            foreach (var comp in flow.OrderedSimComps)
+            {
+                switch (comp)
+                {
+                    case ResourceContainer container:
+                        ports.Add(container.refillExtIn);
+                        ports.Add(container.consumeExtIn);
+                        break;
+                    case Firebox firebox:
+                        ports.Add(firebox.coalControlExtIn);
+                        ports.Add(firebox.ignitionExtIn);
+                        ports.Add(firebox.extinguishExtIn);
+                        break;
+                    case Boiler boiler:
+                        ports.Add(boiler.waterChangeRequestedExtIn);
+                        break;
+                    case ManualOilingPoints points:
+                        ports.Add(points.specialRequestExtIn);
+                        break;
+                }
+            }
+            var overrider = car.SimController.portsOverrider;
+            if (overrider != null)
+            {
+                foreach (var port in flow.AllPorts.Where(p => p.id == overrider.lubricatorSpecialRequestPortId))
+                {
+                    ports.Add(port);
+                }
+            }
+            ports.Remove(null);
+            return ports;
         }
 
         private void Raise(uint id, int index, float value)
         {
-            if (applying || GuestCars.WorldEnding)
+            if (GuestCars.WorldEnding || world.Restoring || restoring || HandcarBar.Quiet || applying && setting == (id, index))
             {
                 // Ending: the world's teardown parts hoses and closes cocks; nobody did that.
+                // Setting: the session sets this very control.
+                // Restoring: a car taken over gets its state, which the old owner had.
+                return;
+            }
+            if (applying && !world.IsSimulated(id))
+            {
+                // The owner's value, or what it sets off here as it did there. On a car simulated
+                // here, what a crew member's input sets off (a cable to the next loco) is news.
                 return;
             }
             // Another machine's couple or uncouple applied here moves a followed car's hoses and
@@ -405,6 +701,20 @@ namespace DvMp
             return c != null && index < c.Entries.Count ? c.Entries[index].Get() : 0;
         }
 
+        public void RestoreControl(uint car, int index, float value)
+        {
+            bool outer = restoring;
+            restoring = true;
+            try
+            {
+                ApplyControl(car, index, value);
+            }
+            finally
+            {
+                restoring = outer;
+            }
+        }
+
         public void ApplyControl(uint car, int index, float value)
         {
             var c = Get(car);
@@ -412,13 +722,65 @@ namespace DvMp
             {
                 return;
             }
+            var (outer, before) = (applying, setting);
+            applying = true;
+            setting = (car, index);
+            try
+            {
+                var entry = c.Entries[index];
+                (restoring && entry.Restore != null ? entry.Restore : entry.Set)(value);
+            }
+            finally
+            {
+                (applying, setting) = (outer, before);
+            }
+        }
+
+        public string[] Names(uint car) => Get(car)?.Entries.Select(e => e.Name).ToArray() ?? Array.Empty<string>();
+
+        public bool IsDriveControl(uint car, int index) => !CableJoining.Now && (Get(car)?.Drive.Contains(index) ?? false);
+
+        public bool IsImpulse(uint car, int index) => Get(car)?.Impulses.Contains(index) ?? false;
+
+        public bool IsMomentary(uint car, int index) => Get(car)?.Momentary.ContainsKey(index) ?? false;
+
+        public float Rest(uint car, int index) => Get(car) is CarControls c && c.Momentary.TryGetValue(index, out float rest) ? rest : 0;
+
+        /// <summary>The game runs each car's simulation once a frame, after the physics steps that apply controls.</summary>
+        public long SimulationStep(uint car) => UnityEngine.Time.frameCount;
+
+        /// <summary>
+        /// Each frame, what a followed car's simulation would do and the owner's readouts cannot
+        /// carry in time: a steam engine's crank turns and beats, and requests are taken (the next
+        /// shovelful of the same size is a change again).
+        /// </summary>
+        public void Frame(float dt)
+        {
+            if (!SessionMenu.Live || !DV.TimeUtil.IsFlowing)
+            {
+                return;
+            }
             applying = true;
             try
             {
-                c.Entries[index].Set(value);
-                if (index == c.WheelRpm && !world.IsSimulated(car) && !float.IsNaN(value) && !float.IsInfinity(value))
+                foreach (var kv in cars)
                 {
-                    c.Traction.wheelRpm = value;
+                    var c = kv.Value;
+                    if (c.Cranks.Count == 0 && c.ImpulsePorts.Count == 0 || c.Car == null || world.IsSimulated(kv.Key))
+                    {
+                        continue;
+                    }
+                    foreach (var port in c.ImpulsePorts)
+                    {
+                        if (port.Value != 0)
+                        {
+                            port.Value = 0;
+                        }
+                    }
+                    foreach (var crank in c.Cranks)
+                    {
+                        Turn(crank, dt * c.Car.SimController.simTimeMultiplier);
+                    }
                 }
             }
             finally
@@ -427,11 +789,21 @@ namespace DvMp
             }
         }
 
-        public string[] Names(uint car) => Get(car)?.Entries.Select(e => e.Name).ToArray() ?? Array.Empty<string>();
+        private static void Turn(Crank crank, float dt)
+        {
+            var engine = crank.Engine;
+            // The engine's own crank: the rods go on from where they stand when it changes hands.
+            ref float rotation = ref CrankRotation(engine);
+            int beat = Core.Replication.SteamCrank.Turn(ref rotation, engine.crankRpm.Value, dt, engine.numCylinders * 2);
+            engine.crankRotationReadOut.Value = rotation;
+            engine.cylindersInletValveOpen.Value = Core.Replication.SteamCrank.OpenInlets(rotation, engine.numCylinders, engine.reverserControl.Value, engine.minCutoff, engine.maxCutoff);
+            if (beat >= 0)
+            {
+                engine.chuffEventReadOut.Value = beat;
+            }
+        }
 
         internal bool HasDrivingControls(uint car) => Get(car)?.Drive.Count > 0;
-
-        public bool IsDriveControl(uint car, int index) => Get(car)?.Drive.Contains(index) ?? false;
 
         public float[] ReadReadouts(uint car)
         {
@@ -440,10 +812,20 @@ namespace DvMp
             {
                 return null;
             }
-            var values = new float[c.Readouts.Length];
-            for (int i = 0; i < values.Length; i++)
+            int ports = c.Readouts.Length;
+            var values = new float[ports + Slip.Count];
+            for (int i = 0; i < ports; i++)
             {
                 values[i] = c.Readouts[i].Value;
+            }
+            if (c.Slip.Slipping != null)
+            {
+                values[ports] = c.Slip.Slipping.wheelslip;
+                values[ports + 1] = c.Slip.Slipping.OrientedMaxWheelslipRpm;
+            }
+            if (c.Slip.Sliding != null)
+            {
+                values[ports + 2] = c.Slip.Sliding.wheelSlide;
             }
             return values;
         }
@@ -451,20 +833,29 @@ namespace DvMp
         public void ApplyReadouts(uint car, float[] values)
         {
             var c = Get(car);
-            if (c == null || values.Length != c.Readouts.Length)
+            if (c == null || c.Readouts.Length == 0 || values.Length != c.Readouts.Length + Slip.Count)
             {
                 return;
             }
+            int ports = c.Readouts.Length;
             applying = true;
             try
             {
-                for (int i = 0; i < values.Length; i++)
+                for (int i = 0; i < ports; i++)
                 {
-                    if (!float.IsNaN(values[i]))
+                    if (!float.IsNaN(values[i]) && !c.Worked.Contains(i))
                     {
                         c.Readouts[i].Value = values[i];
                     }
                 }
+                if (c.WheelRpm >= 0 && !float.IsNaN(values[c.WheelRpm]) && !float.IsInfinity(values[c.WheelRpm]))
+                {
+                    c.Traction.wheelRpm = values[c.WheelRpm];
+                }
+                c.Slip.Wheelslip = values[ports];
+                c.Slip.MaxRpm = values[ports + 1];
+                c.Slip.Slide = values[ports + 2];
+                c.Slip.Known = true;
             }
             finally
             {

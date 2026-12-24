@@ -4,6 +4,7 @@ using System.Collections.ObjectModel;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
+using System.Runtime.CompilerServices;
 using DV.Common;
 using DV.JObjectExtstensions;
 using DV.Scenarios.Common;
@@ -30,6 +31,41 @@ namespace DvMp
                 runner.Host.ItemHost.FlushHeldState();
                 runner.Places.Snapshot(__instance.data);
             }
+        }
+    }
+
+    // FindStartGameData reads DifficultyToUse before GetSaveGameData initializes it.
+    // The saved chunk can therefore be missing or predate a launcher override. Keep
+    // the final selection for this world only, without changing local saves.
+    [HarmonyPatch(typeof(SaveGameManager), nameof(SaveGameManager.FindStartGameData))]
+    internal static class HostDifficulty
+    {
+        private static readonly ConditionalWeakTable<SaveGameManager, IDifficulty> Selections =
+            new ConditionalWeakTable<SaveGameManager, IDifficulty>();
+
+        private static void Postfix(SaveGameManager __instance, AStartGameData __result)
+        {
+            Selections.Remove(__instance);
+            if (__result?.DifficultyToUse is IDifficulty difficulty)
+            {
+                Selections.Add(__instance, difficulty);
+            }
+        }
+
+        internal static List<(int Type, byte[] Data)> ForGuest(SaveGameManager manager)
+        {
+            var chunks = manager.data.CustomChunks;
+            if (!Selections.TryGetValue(manager, out var selected))
+            {
+                return chunks;
+            }
+            var json = new JObject();
+            DifficultyDataUtils.SetDifficultyToJSON(json, selected);
+            var copy = chunks?.FindAll(chunk => chunk.Type != SaveGameManager.CHUNK_DIFFICULTY)
+                ?? new List<(int Type, byte[] Data)>();
+            copy.Add((SaveGameManager.CHUNK_DIFFICULTY, UserManager.ENCODING.GetBytes(json.ToString(Newtonsoft.Json.Formatting.None))));
+            Main.Log.Info($"host difficulty sent: {selected.Name}, HUD {selected.HUD}");
+            return copy;
         }
     }
 
@@ -130,7 +166,7 @@ namespace DvMp
         {
             var manager = SingletonBehaviour<SaveGameManager>.Instance;
             AccessTools.Method(typeof(SaveGameManager), "UpdateInternalData").Invoke(manager, null);
-            var bytes = Pack(manager.data.GetJsonString(), manager.data.CustomChunks);
+            var bytes = Pack(manager.data.GetJsonString(), HostDifficulty.ForGuest(manager));
             Main.Log.Info($"host save packed: {bytes.Length} bytes");
             return bytes;
         }

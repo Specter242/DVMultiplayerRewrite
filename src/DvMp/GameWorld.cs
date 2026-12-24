@@ -454,6 +454,7 @@ namespace DvMp
             var s = new CarState
             {
                 NetId = id,
+                Complete = handoff,
                 Rear = Bogie(car.RearBogie),
                 Front = Bogie(car.FrontBogie),
                 Position = V(Absolute(car.transform.position)),
@@ -483,6 +484,10 @@ namespace DvMp
                 }
                 var sim = car.GetComponent<SimCarStateSave>()?.GetStateSaveData();
                 s.SimState = sim?.ToString(Newtonsoft.Json.Formatting.None);
+                if (IsSimulated(id))
+                {
+                    s.EngineState = GameEngineState.Capture(car);
+                }
             }
             return s;
         }
@@ -606,11 +611,11 @@ namespace DvMp
 
         private readonly Tally pastTrackEnd = new Tally(PastTrackEndReport);
 
-        public void ApplyFollower(CarState s)
+        public bool ApplyFollower(CarState s)
         {
             if (!TryGetCar(s.NetId, out var car) || IsSimulated(s.NetId))
             {
-                return;
+                return false;
             }
             followerVelocity[s.NetId] = new Vector3(s.Velocity.X, s.Velocity.Y, s.Velocity.Z);
             // Damage first: a sample that rerails the car (or comes during its rerail) still carries
@@ -618,8 +623,9 @@ namespace DvMp
             FollowDamage(car, s);
             if (car.IsTeleporting)
             {
-                // Rerailing here (the game's coroutine): it places the car itself.
-                return;
+                // Rerailing here (the game's coroutine): it places the car itself, near enough; the
+                // owner's place is set after.
+                return false;
             }
             bool derailed = s.Rear.Derailed && s.Front.Derailed;
             if (derailed && !car.derailed)
@@ -636,19 +642,41 @@ namespace DvMp
                 }
                 SetKinematic(car, true);
             }
-            else if (!derailed && car.derailed)
+            else if (!derailed && car.derailed && RerailAsOwner(car, s))
             {
-                var onTrack = !s.Front.Derailed ? s.Front : s.Rear;
-                if (onTrack.Track < Tracks.Length)
-                {
-                    log.Info($"car {s.NetId} rerailed on its owner; rerailing it here");
-                    var rot = new Quaternion(s.Rotation.X, s.Rotation.Y, s.Rotation.Z, s.Rotation.W);
-                    car.Rerail(Tracks[onTrack.Track], ToWorld(s.Position), rot * Vector3.forward);
-                    GameRadio.OwnerRerailed(s.NetId);
-                    return;
-                }
+                return false;
             }
             Place(car, s);
+            FollowBrakes(car, s);
+            return true;
+        }
+
+        /// <summary>Starts the game's rerail, done a physics step later, where the owner's car stands.</summary>
+        private bool RerailAsOwner(TrainCar car, CarState s)
+        {
+            var onTrack = !s.Front.Derailed ? s.Front : s.Rear;
+            if (onTrack.Track >= Tracks.Length)
+            {
+                return false;
+            }
+            log.Info($"car {s.NetId} rerailed on its owner; rerailing it here");
+            var rot = new Quaternion(s.Rotation.X, s.Rotation.Y, s.Rotation.Z, s.Rotation.W);
+            car.Rerail(Tracks[onTrack.Track], ToWorld(s.Position), rot * Vector3.forward);
+            GameRadio.OwnerRerailed(s.NetId);
+            return true;
+        }
+
+        public void HoldFollower(CarState s)
+        {
+            if (TryGetCar(s.NetId, out var car) && !IsSimulated(s.NetId) && !car.IsTeleporting)
+            {
+                FollowDamage(car, s);
+                FollowBrakes(car, s);
+            }
+        }
+
+        private static void FollowBrakes(TrainCar car, CarState s)
+        {
             var brakes = car.brakeSystem;
             if (brakes != null)
             {
@@ -660,7 +688,7 @@ namespace DvMp
                 }
                 brakes.ForceCylinderPressure(s.BrakeCylinder);
                 brakes.SetMainReservoirPressure(s.MainReservoir);
-                SetBrakeHeat(brakes, s, derailed);
+                SetBrakeHeat(brakes, s, s.Rear.Derailed && s.Front.Derailed);
             }
         }
 
@@ -741,11 +769,47 @@ namespace DvMp
             }
         }
 
+        /// <summary>A car taken over is getting its state: what that moves (levers, cocks) is no player's input.</summary>
+        public bool Restoring { get; private set; }
+
         public void ApplyHandoff(CarState s)
+        {
+            Restoring = true;
+            try
+            {
+                Resume(s);
+            }
+            finally
+            {
+                Restoring = false;
+            }
+        }
+
+        private void Resume(CarState s)
         {
             if (!TryGetCar(s.NetId, out var car))
             {
                 return;
+            }
+            bool derailed = s.Rear.Derailed && s.Front.Derailed;
+            if (derailed && !car.derailed)
+            {
+                // It came off after the last state its owner's followers were shown.
+                applyingOwnerDerail = true;
+                try
+                {
+                    car.Derail();
+                }
+                finally
+                {
+                    applyingOwnerDerail = false;
+                }
+            }
+            else if (!derailed && car.derailed && !car.IsTeleporting)
+            {
+                // Rerailed after the last state its owner's followers were shown. Before this game
+                // simulates it: the uncoupling in it is the owner's.
+                RerailAsOwner(car, s);
             }
             float before = BogieOffset(car);
             var rot = new Quaternion(s.Rotation.X, s.Rotation.Y, s.Rotation.Z, s.Rotation.W);
@@ -757,7 +821,7 @@ namespace DvMp
                     b.ResetBogiesToStartPosition();
                 }
             }
-            if (SetTravellers(car, s, fresh: true))
+            if (!derailed && SetTravellers(car, s, fresh: true))
             {
                 var rear = car.RearBogie;
                 var front = car.FrontBogie;
@@ -797,14 +861,15 @@ namespace DvMp
             simulated[s.NetId] = true;
             if (car.rb != null)
             {
-                car.rb.velocity = car.transform.forward * s.Speed;
+                // A derailed car slides whichever way it was going, not along its frame.
+                car.rb.velocity = derailed ? new Vector3(s.Velocity.X, s.Velocity.Y, s.Velocity.Z) : car.transform.forward * s.Speed;
                 car.rb.angularVelocity = Vector3.zero;
             }
             foreach (var b in car.Bogies)
             {
                 if (b.rb != null)
                 {
-                    b.rb.velocity = b.transform.forward * s.Speed;
+                    b.rb.velocity = derailed ? new Vector3(s.Velocity.X, s.Velocity.Y, s.Velocity.Z) : b.transform.forward * s.Speed;
                     b.rb.angularVelocity = Vector3.zero;
                 }
             }
@@ -819,20 +884,23 @@ namespace DvMp
                     log.Warn($"car {s.NetId}: simulation state not applied: {e.Message}");
                 }
             }
+            if (s.EngineState != null && !GameEngineState.Restore(car, s.EngineState))
+            {
+                log.Warn($"car {s.NetId}: the running engine's state is of another build of it; it goes on from the game's saved state");
+            }
             // After the simulation's own damage: a grant without its owner's release has an older
             // simulation (the checkpoint) under the newest snapshot's damage, which stands.
             FollowDamage(car, s);
             if (car.brakeSystem != null)
             {
-                car.brakeSystem.SetHandbrakePosition(s.Handbrake);
                 // A follower's reservoirs were never stepped from the owner's: the owner's own (as the
-                // game's save keeps them), so a brake applied or charging continues as it was.
-                if (s.AuxReservoir > 0)
+                // game's save keeps them), so a brake applied or charging continues as it was. A state
+                // that is not whole (this game resuming after a stall) leaves them, and a handbrake
+                // turned since, as they are.
+                if (s.Complete)
                 {
+                    car.brakeSystem.SetHandbrakePosition(s.Handbrake);
                     car.brakeSystem.SetAuxReservoirPressure(s.AuxReservoir);
-                }
-                if (s.ControlReservoir > 0)
-                {
                     car.brakeSystem.SetControlReservoirPressure(s.ControlReservoir);
                 }
                 car.brakeSystem.SetMainReservoirPressure(s.MainReservoir);
@@ -950,6 +1018,28 @@ namespace DvMp
             }
             return extra.Count;
         }
+
+        public bool ChangedAtRest(uint id, CarState sent)
+        {
+            if (!TryGetCar(id, out var car))
+            {
+                return false;
+            }
+            var brakes = car.brakeSystem;
+            if (brakes != null
+                && (Mathf.Abs(brakes.brakePipePressure - sent.BrakePipe) >= RestPressureChange
+                    || Mathf.Abs(brakes.brakeCylinderPressure - sent.BrakeCylinder) >= RestPressureChange
+                    || Mathf.Abs(brakes.mainReservoirPressure - sent.MainReservoir) >= RestPressureChange
+                    || Mathf.Abs(brakes.handbrakePosition - sent.Handbrake) >= 0.005f
+                    || Mathf.Abs(brakes.heatController.temperature - sent.BrakeTemperature) >= SnapshotBuffer.RestTemperature))
+            {
+                return true;
+            }
+            return car.CarDamage != null && car.CarDamage.currentHealth != sent.BodyHealth;
+        }
+
+        /// <summary>A parked car's brake pressure that moved this far (bar) is sent at once: a needle's width.</summary>
+        private const float RestPressureChange = 0.02f;
 
         public bool IsMoving(uint id)
         {

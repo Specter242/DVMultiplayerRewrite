@@ -18,8 +18,15 @@ namespace DvMp.Core.Session
         internal double LastPoseAt;
         internal double LeaseDeadline;
         internal uint InputBaseline;
-        internal double InputSecond = double.NaN;
-        internal int InputsThisSecond;
+
+        /// <summary>Inputs that came from this player.</summary>
+        internal uint InputsHeard;
+
+        /// <summary>Inputs this player may still send on now, and as of when (<see cref="HostSession.MaxInputsPerSecond"/>).</summary>
+        internal double InputAllowance = HostSession.MaxInputsPerSecond, InputAllowanceAt;
+
+        /// <summary>Inputs past the allowance, sent on in order as it comes back.</summary>
+        internal readonly Queue<ControlInput> WaitingInputs = new Queue<ControlInput>();
 
         /// <summary>Where this player is (absolute; a rider at their car), for snapshot interest; null until known.</summary>
         internal Vec3? Position;
@@ -32,6 +39,9 @@ namespace DvMp.Core.Session
 
         /// <summary>Per car: when a snapshot of it last went to this player, and whether it was moving then.</summary>
         internal readonly Dictionary<uint, (double time, bool moving)> SentCars = new Dictionary<uint, (double, bool)>();
+
+        /// <summary>Per car: when its readouts last went to this player.</summary>
+        internal readonly Dictionary<uint, double> SentReadouts = new Dictionary<uint, double>();
     }
 
     /// <summary>
@@ -210,6 +220,41 @@ namespace DvMp.Core.Session
                         RelayToOwner(car, channel, data);
                     }
                 }
+            }
+        }
+
+        /// <summary>
+        /// Control inputs for cars changing hands, in the order they came. The game that gets the
+        /// train may drop out before it does, and the host does not know the next one until then.
+        /// </summary>
+        private readonly List<ControlInput> heldInputs = new List<ControlInput>();
+
+        private void RelayInput(ControlInput m)
+        {
+            if (!Authority.TryGet(m.Car, out var o))
+            {
+                return;
+            }
+            if (!o.Pending)
+            {
+                SendTo(o.Owner, Channel.Reliable, Bytes(m.Write));
+                return;
+            }
+            if (heldInputs.Count(h => h.Car == m.Car) >= MaxHeldForOwner)
+            {
+                heldInputs.RemoveAt(heldInputs.FindIndex(h => h.Car == m.Car));
+                log.Warn($"car {m.Car}: more than {MaxHeldForOwner} control inputs while it changes hands; the oldest dropped");
+            }
+            heldInputs.Add(m);
+        }
+
+        private void FlushHeldInputs(ICollection<uint> cars)
+        {
+            var ready = heldInputs.Where(m => cars.Contains(m.Car)).ToList();
+            heldInputs.RemoveAll(m => cars.Contains(m.Car));
+            foreach (var m in ready)
+            {
+                RelayInput(m);
             }
         }
 
@@ -664,7 +709,7 @@ namespace DvMp.Core.Session
                 spawned.Add(id);
                 Authority.RegisterCar(id, HostId);
                 Local.AddLocalCar(id, car.Livery, HostId);
-                history.Observe(car.State);
+                history.Observe(car.State, now);
                 m.Cars.Add((car, HostId));
             }
             var ids = new HashSet<uint>(m.Cars.Select(c => c.car.State.NetId));
@@ -690,6 +735,7 @@ namespace DvMp.Core.Session
                 history.Forget(id);
                 Local.Forget(id);
                 heldForOwner.Remove(id);
+                heldInputs.RemoveAll(m => m.Car == id);
                 foreach (var key in new List<(uint car, string key)>(carModStates.Keys))
                 {
                     if (key.car == id)
@@ -700,6 +746,7 @@ namespace DvMp.Core.Session
                 foreach (var p in byPeer.Values)
                 {
                     p.SentCars.Remove(id);
+                    p.SentReadouts.Remove(id);
                 }
                 m.Cars.Add(id);
             }
@@ -721,8 +768,14 @@ namespace DvMp.Core.Session
         public void Tick()
         {
             now = clock();
+            // A train released or taken over while messages are read is as of now, not of the last tick.
+            Local.SeedHostTime(now);
             PublishPresenceRule();
             CheckVote();
+            foreach (var player in byId.Values)
+            {
+                SendWaitingInputs(player);
+            }
             transport.Poll();
             Drain();
             foreach (var t in Authority.Update(world.GetTrainsets(), now))
@@ -948,6 +1001,7 @@ namespace DvMp.Core.Session
                 s = world.Capture(id, handoff: true);
             }
             s.Epoch = epoch;
+            Local.Controls.LetGo(s);
             return s;
         }
 
@@ -969,6 +1023,9 @@ namespace DvMp.Core.Session
             {
                 return;
             }
+            // Its last moves count, also those for a train still changing hands, but not what it held down.
+            SendWaitingInputs(player, all: true);
+            heldInputs.RemoveAll(m => m.Sender == player.Id && Local.Controls.WithoutHolds(m) == null);
             byPeer.Remove(peer);
             byId.Remove(player.Id);
             HoldPlace(player);
@@ -1061,10 +1118,22 @@ namespace DvMp.Core.Session
                     }
                     state.Sender = player.Id;
                     state.Acks.RemoveAll(ObsoleteAck);
+                    if (player.Id != HostId)
+                    {
+                        history.Controls(state);
+                    }
                     Broadcast(Channel.Reliable, Bytes(state.Write), except: player.Id);
                     break;
                 case MsgType.Readouts:
                     OnReadouts(player, Readouts.Read(r));
+                    break;
+                case MsgType.RefreshControls:
+                    // A follower whose controls differ from the owner's; a pending grant sends them all anyway.
+                    var differs = r.UInt();
+                    if (Authority.TryGet(differs, out var asked) && !asked.Pending && asked.Owner != player.Id)
+                    {
+                        SendTo(asked.Owner, Channel.Reliable, SimpleMessages.Claim(MsgType.RefreshControls, differs));
+                    }
                     break;
                 case MsgType.ReleaseDrive:
                     Authority.Unclaim(player.Id);
@@ -1139,7 +1208,7 @@ namespace DvMp.Core.Session
                 if (refusal == null)
                 {
                     accepted.States.Add(s);
-                    history.Observe(s);
+                    history.Observe(s, m.HostTime);
                 }
                 else if (player.Id != HostId)
                 {
@@ -1244,32 +1313,52 @@ namespace DvMp.Core.Session
         private bool ObsoleteAck((byte player, uint seq) ack) =>
             !byId.TryGetValue(ack.player, out var player) || ack.seq <= player.InputBaseline || ack.seq > lastInputs[ack.player];
 
-        public const int MaxInputsPerSecond = 120;
+        public const int MaxInputsPerSecond = 600;
+
+        /// <summary>The most inputs of one player that wait; past it they are dropped.</summary>
+        public const int MaxWaitingInputs = 1200;
+
+        /// <summary>Inputs that may have been lost to a failure here before one is out of order.</summary>
+        private const uint MaxInputsMissed = 1024;
 
         private void OnControlInput(PlayerInfo player, ControlInput m)
         {
+            // Numbered one by one from the baseline: a number far ahead would leave none for whoever gets this place next.
+            player.InputsHeard++;
+            if (m.Seq > (ulong)player.InputBaseline + player.InputsHeard + MaxInputsMissed)
+            {
+                return;
+            }
             if (!spawned.Contains(m.Car))
             {
                 return;
             }
-            double second = Math.Floor(now);
-            if (player.InputSecond != second)
-            {
-                player.InputSecond = second;
-                player.InputsThisSecond = 0;
-            }
-            if (++player.InputsThisSecond > MaxInputsPerSecond)
-            {
-                return;
-            }
-            if (m.Seq <= lastInputs[player.Id])
+            if (m.Seq <= lastInputs[player.Id] || player.WaitingInputs.Count >= MaxWaitingInputs)
             {
                 return;
             }
             lastInputs[player.Id] = m.Seq;
             m.Sender = player.Id;
-            SendTo(Authority.OwnerOf(m.Car), Channel.Reliable, Bytes(m.Write));
+            player.WaitingInputs.Enqueue(m);
+            SendWaitingInputs(player);
         }
+
+        private void SendWaitingInputs(PlayerInfo player, bool all = false)
+        {
+            player.InputAllowance = Math.Min(MaxInputsPerSecond, player.InputAllowance + Math.Max(0, now - player.InputAllowanceAt) * MaxInputsPerSecond);
+            player.InputAllowanceAt = now;
+            while (player.WaitingInputs.Count > 0 && (all || player.InputAllowance >= 1))
+            {
+                player.InputAllowance--;
+                RelayInput(player.WaitingInputs.Dequeue());
+            }
+        }
+
+        /// <summary>Readouts of a car beyond <see cref="Interest.Near"/>, heard but not read, go this seldom (s).</summary>
+        public const double FarReadoutInterval = 0.4;
+
+        /// <summary>Readouts passed on to guests, all together (for tests).</summary>
+        public long ReadoutsSent { get; private set; }
 
         /// <summary>The owner's readouts go to players near enough to see them.</summary>
         private void OnReadouts(PlayerInfo player, Readouts m)
@@ -1279,6 +1368,7 @@ namespace DvMp.Core.Session
                 return;
             }
             m.Sender = player.Id;
+            m.HostTime = WithinReason(m.HostTime);
             var data = Bytes(m.Write);
             if (player.Id != HostId)
             {
@@ -1291,10 +1381,17 @@ namespace DvMp.Core.Session
                 {
                     continue;
                 }
-                if (car != null && receiver.Position.HasValue && Vec3.Distance(receiver.Position.Value, car.Position) > Interest.Medium)
+                float distance = car != null && receiver.Position.HasValue ? Vec3.Distance(receiver.Position.Value, car.Position) : 0;
+                if (distance > Interest.Medium)
                 {
                     continue;
                 }
+                if (distance > Interest.Near && m.Digest == 0 && !m.Edge && receiver.SentReadouts.TryGetValue(m.Car, out var sent) && now - sent < FarReadoutInterval && now >= sent)
+                {
+                    continue;
+                }
+                receiver.SentReadouts[m.Car] = now;
+                ReadoutsSent++;
                 transport.Send(receiver.Peer, Channel.Unreliable, data);
             }
         }
@@ -1355,6 +1452,10 @@ namespace DvMp.Core.Session
                 log.Info($"stale release epoch {m.Epoch} from {player.Id}");
                 return;
             }
+            if (player.Id != HostId)
+            {
+                m.HostTime = WithinReason(m.HostTime);
+            }
             // The grant carries exactly the transfer's cars, each once: the releasing game's state
             // where it sent one, else the host's newest (a car missing from that game's world would
             // otherwise be owned by the receiver and simulated nowhere). Other cars it sent are dropped.
@@ -1388,11 +1489,32 @@ namespace DvMp.Core.Session
             FinishGrant(t, grant, CouplingState.Capture(sent.Keys, m.Couplings));
         }
 
+        /// <summary>
+        /// A horn whose holder left while the car changed hands: the new owner heard of the player
+        /// leaving before it got the car, so nobody else would let it go.
+        /// </summary>
+        private void LetGoOfTheDeparted(CarState s)
+        {
+            if (s.Controls == null || s.ControlHolders == null)
+            {
+                return;
+            }
+            foreach (var (index, player) in s.ControlHolders)
+            {
+                if (!byId.ContainsKey(player) && index < s.Controls.Length)
+                {
+                    Local.Controls.LetGo(s, index);
+                }
+            }
+            s.ControlHolders.RemoveAll(h => !byId.ContainsKey(h.player));
+        }
+
         private void FinishGrant(Transfer t, Handoff grant, CouplingState links)
         {
             foreach (var s in grant.States)
             {
                 s.ControlAcks?.RemoveAll(ObsoleteAck);
+                LetGoOfTheDeparted(s);
                 history.Granted(s, t.To != HostId);
             }
             if (links.Cars.Count > 1)
@@ -1402,6 +1524,7 @@ namespace DvMp.Core.Session
             SendTo(t.To, Channel.Reliable, Bytes(grant.Write));
             Broadcast(Channel.Reliable, Bytes(OwnerMessage(t, pending: false).Write));
             FlushHeldForOwner(t.Cars);
+            FlushHeldInputs(t.Cars);
         }
 
         private void OnTopology(PlayerInfo player, Topology m)

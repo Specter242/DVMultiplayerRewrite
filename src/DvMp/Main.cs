@@ -15,7 +15,7 @@ namespace DvMp
 {
     public static class Main
     {
-        public const string Version = "0.1.0";
+        public const string Version = "0.2.0";
 
         public static UnityModManager.ModEntry Mod { get; private set; }
 
@@ -885,6 +885,7 @@ namespace DvMp
 
         private void Update()
         {
+            Controls.Frame(Time.deltaTime);
             items?.Tick(Time.deltaTime);
             customizations?.Tick();
             api.Tick();

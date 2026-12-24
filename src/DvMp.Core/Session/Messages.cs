@@ -72,6 +72,7 @@ namespace DvMp.Core.Session
 
         ModSettings = 69,
 
+        /// <summary>uint car: its owner sends every control again (one side's differ, or it had not listed them).</summary>
         RefreshControls = 70,
         SimulationLease = 71,
         CouplingState = 72,
@@ -150,7 +151,7 @@ namespace DvMp.Core.Session
 
     public sealed class Hello
     {
-        public const uint Protocol = 28;
+        public const uint Protocol = 29;
         public uint ProtocolVersion = Protocol;
         public string ModVersion;
         public string PlayerKey;

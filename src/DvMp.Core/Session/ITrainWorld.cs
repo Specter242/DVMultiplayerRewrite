@@ -30,7 +30,20 @@ namespace DvMp.Core.Session
         void ApplyHandoff(CarState state);
 
         /// <summary>Moves a follower to an interpolated state.</summary>
-        void ApplyFollower(CarState state);
+        /// <returns>False when the game could not place it yet (it is being rerailed): the state is not shown.</returns>
+        bool ApplyFollower(CarState state);
+
+        /// <summary>
+        /// Sets a parked follower's brakes and damage again: its brakes run on here by themselves
+        /// and drift from the owner's.
+        /// </summary>
+        void HoldFollower(CarState state);
+
+        /// <summary>
+        /// Whether a car standing still shows something else than in <paramref name="sent"/> (brake
+        /// pressures, handbrake, heat, damage), enough to send it before its next keep-alive. Cheap.
+        /// </summary>
+        bool ChangedAtRest(uint car, CarState sent);
 
         /// <summary>The car as a spawn message describes it (livery, game ID and GUID, current state).</summary>
         SpawnedCar Describe(uint car);

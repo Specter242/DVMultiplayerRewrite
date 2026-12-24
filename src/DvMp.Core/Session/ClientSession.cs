@@ -118,6 +118,11 @@ namespace DvMp.Core.Session
 
         public void Tick()
         {
+            if (State == ClientState.Joined || State == ClientState.Synchronizing)
+            {
+                // A train released or taken over while messages are read is as of now, not of the last tick.
+                Local.SeedHostTime(HostClock.HostNow(clock()));
+            }
             transport.Poll();
             double local = clock();
             if (State == ClientState.Connecting)

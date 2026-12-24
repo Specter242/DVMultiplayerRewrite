@@ -33,6 +33,13 @@ namespace DvMp.Core.Session
 
         /// <summary>Follower: the state last applied to the car here.</summary>
         internal CarState Applied;
+
+        /// <summary>Follower: when a settled car's brakes are next set to the owner's again.</summary>
+        internal double NextHold;
+
+        /// <summary>Owner: the car as last sent, and when it is next compared with that while it rests.</summary>
+        internal CarState Sent;
+        internal double NextLook;
     }
 
     public sealed class LocalReplica
@@ -42,6 +49,12 @@ namespace DvMp.Core.Session
 
         /// <summary>A car at rest is sent this often (s), so a lost last snapshot heals; a moving one every tick.</summary>
         public const double RestInterval = 2.0;
+
+        /// <summary>...and this often (s) while its brakes, heat or damage change: a parked loco's gauges are read too.</summary>
+        public const double RestChangeInterval = 0.1;
+
+        /// <summary>A settled follower's brakes are set to its owner's this often (s).</summary>
+        public const double HoldInterval = 0.5;
 
         public const double CheckpointInterval = 5.0;
 
@@ -76,7 +89,8 @@ namespace DvMp.Core.Session
             ModClient = new ModHub(this.log);
             Items = new ItemReplica(Requests, uplink, () => PlayerId, this.log);
             Junctions = new JunctionReplica(Requests, this.log, () => PlayerId != HostSession.HostId, text => Notice?.Invoke(text));
-            Controls = new ControlReplica(uplink, () => PlayerId, id => cars.TryGetValue(id, out var rec) ? rec : null, ClaimDrive, ReleaseDrive, this.log, text => Notice?.Invoke(text));
+            Controls = new ControlReplica(uplink, () => PlayerId, id => cars.TryGetValue(id, out var rec) ? rec : null, ClaimDrive, ReleaseDrive, this.log, text => Notice?.Invoke(text),
+                (a, b) => world.GetTrainsets().Any(t => t.Cars.Contains(a) && t.Cars.Contains(b)));
             DrivingHandover.Listen(this);
             CallSigns.Listen(this, text => Notice?.Invoke(text));
             TimeVote.Listen(this, text => Notice?.Invoke(text));
@@ -155,8 +169,12 @@ namespace DvMp.Core.Session
         /// <summary>The host's join state has all arrived (the host's own player: always).</summary>
         public bool JoinComplete { get; internal set; }
 
-        /// <summary>Followers render this far behind host time (s).</summary>
+        /// <summary>Followers render at least this far behind host time (s).</summary>
         public double InterpolationDelay { get; set; } = 0.1;
+
+        public double FollowerDelay => followDelay.Now;
+
+        private readonly FollowDelay followDelay = new FollowDelay();
 
         /// <summary>Seconds between log lines on how often followers ran past their newest snapshot.</summary>
         public const double ExtrapolationReport = 60;
@@ -268,6 +286,7 @@ namespace DvMp.Core.Session
             cars.Remove(netId);
             lacking.Remove(netId);
             spawnRequests.Remove(netId);
+            takeoverFailures.Remove(netId);
             Controls.Forget(netId);
             Mods.Forget(netId);
         }
@@ -358,7 +377,7 @@ namespace DvMp.Core.Session
             {
                 SendCheckpoints(hostTime);
             }
-            double render = renderClock.Next(hostTime - InterpolationDelay, Step);
+            double render = renderClock.Next(hostTime - followDelay.Next(hostTime, Step, InterpolationDelay, SnapshotInterval), Step);
             foreach (var r in cars.Values)
             {
                 if (r.Simulated || !world.HasCar(r.NetId))
@@ -367,7 +386,12 @@ namespace DvMp.Core.Session
                 }
                 if (r.Buffer.Count == 0 || r.SettledAt == r.Buffer.NewestTime)
                 {
-                    // A parked car stays where it was last placed: nothing to do until it moves.
+                    // A parked car stays where it was last placed: only its brakes run on.
+                    if (r.Applied != null && hostTime >= r.NextHold)
+                    {
+                        r.NextHold = hostTime + HoldInterval;
+                        world.HoldFollower(r.Applied);
+                    }
                     continue;
                 }
                 var s = r.Buffer.Sample(render, out float ahead);
@@ -379,8 +403,12 @@ namespace DvMp.Core.Session
                 {
                     extrapolated.Pass();
                 }
-                world.ApplyFollower(s);
+                if (!world.ApplyFollower(s))
+                {
+                    continue;
+                }
                 r.Applied = s;
+                r.NextHold = hostTime + HoldInterval;
                 if (r.Buffer.IsResting(render))
                 {
                     r.SettledAt = r.Buffer.NewestTime;
@@ -501,7 +529,13 @@ namespace DvMp.Core.Session
                 }
                 // Moving cars go out every tick; a resting one once as it stops, then as a keep-alive.
                 bool moving = world.IsMoving(r.NetId);
-                if (moving || r.WasMoving || hostTime >= r.NextRest)
+                bool changed = false;
+                if (!moving && r.Sent != null && hostTime >= r.NextLook)
+                {
+                    r.NextLook = hostTime + RestChangeInterval;
+                    changed = world.ChangedAtRest(r.NetId, r.Sent);
+                }
+                if (moving || r.WasMoving || changed || hostTime >= r.NextRest)
                 {
                     r.WasMoving = moving;
                     if (!moving)
@@ -518,6 +552,7 @@ namespace DvMp.Core.Session
                 {
                     var s = world.Capture(r.NetId, handoff: false);
                     s.Epoch = r.Epoch;
+                    r.Sent = s;
                     snap.States.Add(s);
                 }
                 writer.Reset();
@@ -536,7 +571,7 @@ namespace DvMp.Core.Session
             nextSnapshot = 0;
             foreach (var r in cars.Values)
             {
-                r.NextRest = 0;
+                r.NextRest = r.NextLook = r.NextHold = 0;
                 // Re-armed at the next tick: a checkpoint a full interval later.
                 r.NextCheckpoint = 0;
             }
@@ -546,6 +581,8 @@ namespace DvMp.Core.Session
                 unconfirmed[i] = (u.action, u.a, u.b, Math.Min(u.at, hostTime));
             }
             trainCheckedAt = double.NegativeInfinity;
+            crewCheckedAt = double.NegativeInfinity;
+            followDelay.Clear();
             renderClock.Reset();
             extrapolated.Reset();
             Players.Rebase();
@@ -737,9 +774,9 @@ namespace DvMp.Core.Session
                 var id = car.State.NetId;
                 if (cars.TryGetValue(id, out var known))
                 {
-                    if (lacking.Contains(id) && !world.HasCar(id) && !known.Simulated)
+                    if (lacking.Contains(id) && !known.Simulated)
                     {
-                        if (!TrySpawn(car))
+                        if (!world.HasCar(id) && !TrySpawn(car))
                         {
                             AskAgain(id, lacks);
                             continue;
@@ -841,10 +878,16 @@ namespace DvMp.Core.Session
                 {
                     continue;
                 }
+                bool lost = m.Owner != PlayerId && (rec.Simulated || rec.Suspended != null);
+                bool changed = m.Owner != rec.Owner;
                 if (m.Owner != PlayerId)
                 {
                     StopSimulation(rec);
                     rec.Suspended = null;
+                }
+                if (lost || changed)
+                {
+                    Controls.OwnerChanged(id, m.Owner, lost);
                 }
                 rec.Epoch = m.Epoch;
                 rec.Pending = m.Pending;
@@ -889,6 +932,7 @@ namespace DvMp.Core.Session
             bool ok = true;
             // Check every poll while paused, including grants that arrived during the pause.
             permitted = allow;
+            var resumed = new List<uint>();
             foreach (var rec in cars.Values)
             {
                 if (rec.Owner != PlayerId || rec.Pending || !world.HasCar(rec.NetId))
@@ -907,38 +951,90 @@ namespace DvMp.Core.Session
                         ok = false;
                         log.Warn($"car {rec.NetId}: could not save motion while pausing: {e}");
                     }
-                    StopSimulation(rec);
+                    try
+                    {
+                        StopSimulation(rec);
+                    }
+                    catch (Exception e)
+                    {
+                        ok = false;
+                        rec.Simulated = false;
+                        log.Warn($"car {rec.NetId}: could not be stopped: {e}");
+                    }
                 }
                 else if (allow && rec.Suspended != null)
                 {
                     try
                     {
-                        world.ApplyHandoff(rec.Suspended);
-                        world.SetSimulated(rec.NetId, true);
+                        Controls.Load(world, rec.Suspended);
+                        Controls.Start(world, rec.NetId);
                         rec.Suspended = null;
                         rec.Simulated = true;
-                        Controls.OnGranted(rec.NetId);
-                        NotifySimulation(rec.NetId, true);
+                        resumed.Add(rec.NetId);
                     }
                     catch (Exception e)
                     {
                         ok = false;
-                        world.SetSimulated(rec.NetId, false);
                         rec.Simulated = false;
                         log.Warn($"car {rec.NetId}: could not restore motion after pausing: {e}");
+                        try
+                        {
+                            world.SetSimulated(rec.NetId, false);
+                        }
+                        catch (Exception again)
+                        {
+                            log.Warn($"car {rec.NetId}: nor stopped: {again.Message}");
+                        }
                     }
                 }
             }
             if (!ok && allow)
             {
+                // The host gets them all back: those that did resume pause again, having told nobody.
                 SetSimulationPermission(false);
+                return false;
+            }
+            TakeInputs(resumed);
+            foreach (var id in resumed)
+            {
+                NotifySimulation(id, true);
             }
             return ok;
+        }
+
+        /// <summary>What came for cars now simulated here applies; one car's trouble does not keep the rest from being told of.</summary>
+        private void TakeInputs(List<uint> here)
+        {
+            try
+            {
+                Controls.OnGranted(here);
+            }
+            catch (Exception e)
+            {
+                log.Warn($"[{string.Join(",", here)}]: waiting inputs not applied: {e}");
+                try
+                {
+                    Controls.SendFullState(here);
+                }
+                catch (Exception again)
+                {
+                    log.Warn($"[{string.Join(",", here)}]: nor their controls sent: {again.Message}");
+                }
+            }
         }
 
         private void OnRelease(Release m)
         {
             var handoff = new Handoff { Type = MsgType.Released, Epoch = m.Epoch, HostTime = hostNow };
+            // Before any is captured: an input to one loco also moves the ones joined to it.
+            try
+            {
+                Controls.ApplyWaiting(m.Cars);
+            }
+            catch (Exception e)
+            {
+                log.Warn($"[{string.Join(",", m.Cars)}]: waiting inputs not applied before the release: {e}");
+            }
             foreach (var id in m.Cars)
             {
                 if (!cars.TryGetValue(id, out var rec) || !world.HasCar(id))
@@ -958,6 +1054,7 @@ namespace DvMp.Core.Session
                 }
                 rec.Buffer.Clear();
                 rec.Applied = null;
+                rec.Sent = null;
                 try
                 {
                     var s = world.Capture(id, handoff: true);
@@ -975,6 +1072,7 @@ namespace DvMp.Core.Session
                 {
                     // The host substitutes its last known state for an omitted car.
                     log.Warn($"car {id}: release capture failed: {e}");
+                    Controls.OwnerChanged(id, m.To, lost: true);
                 }
                 rec.Suspended = null;
                 rec.Epoch = m.Epoch;
@@ -1032,6 +1130,9 @@ namespace DvMp.Core.Session
         private void OnGrant(Handoff m)
         {
             var lacks = new CarsMissing { Epoch = m.Epoch };
+            var here = new List<uint>();
+            // Every car first: what a crew member's input sets off reaches the locos joined to it,
+            // and one restored after that would undo it.
             foreach (var s in m.States)
             {
                 if (!cars.TryGetValue(s.NetId, out var rec) || !world.HasCar(s.NetId))
@@ -1041,24 +1142,55 @@ namespace DvMp.Core.Session
                     lacking.Add(s.NetId);
                     continue;
                 }
-                // The state is as of m.HostTime; carry it forward to now (bounded) before resuming.
-                var sim = s.SimState;
-                float age = (float)Math.Max(0, Math.Min(hostNow - m.HostTime, SnapshotBuffer.MaxExtrapolation));
-                var now = age > 0 ? CarState.Extrapolate(s, age) : s;
-                now.SimState = sim;
                 rec.Epoch = m.Epoch;
                 rec.Suspended = null;
                 rec.Pending = false;
-                world.ApplyHandoff(now);
-                // After the game's own state, so the handed-over control values are what stays.
-                Controls.TakeHandoff(s);
-                world.SetSimulated(s.NetId, true);
-                rec.Simulated = true;
                 rec.Buffer.Clear();
                 rec.Applied = null;
-                Controls.OnGranted(s.NetId);
-                NotifySimulation(s.NetId, true);
-                SetOwner(rec, PlayerId);
+                rec.Sent = null;
+                try
+                {
+                    // The state is as of m.HostTime; carry it forward to now (bounded) before resuming.
+                    float age = (float)Math.Max(0, Math.Min(hostNow - m.HostTime, SnapshotBuffer.MaxExtrapolation));
+                    var now = age > 0 ? CarState.Extrapolate(s, age) : s;
+                    now.SimState = s.SimState;
+                    now.EngineState = s.EngineState;
+                    Controls.Load(world, now);
+                    // After the game's own state, so the handed-over control values are what stays.
+                    Controls.TakeHandoff(s);
+                    Controls.Start(world, s.NetId);
+                    takeoverFailures.Remove(s.NetId);
+                }
+                catch (Exception e)
+                {
+                    // Each car on its own: the rest of the train was granted too.
+                    log.Warn($"car {s.NetId}: could not be taken over: {e}");
+                    if (!TakeAsItStands(rec, s))
+                    {
+                        lacks.Cars.Add(s.NetId);
+                        continue;
+                    }
+                }
+                here.Add(s.NetId);
+            }
+            try
+            {
+                Controls.TakeOwnMoves(here);
+            }
+            catch (Exception e)
+            {
+                log.Warn($"[{string.Join(",", here)}]: this player's own moves not applied: {e}");
+            }
+            foreach (var id in here)
+            {
+                // Only now: what restoring one loco sets off on another is nothing to tell the others.
+                cars[id].Simulated = true;
+            }
+            TakeInputs(here);
+            foreach (var id in here)
+            {
+                NotifySimulation(id, true);
+                SetOwner(cars[id], PlayerId);
             }
             log.Info($"granted [{string.Join(",", m.States.Select(s => s.NetId))}] (epoch {m.Epoch})");
             if (lacks.Cars.Count > 0)
@@ -1070,8 +1202,65 @@ namespace DvMp.Core.Session
             }
         }
 
+        /// <summary>How often this game failed to take over each car.</summary>
+        private readonly Dictionary<uint, int> takeoverFailures = new Dictionary<uint, int>();
+
+        /// <summary>A car this game fails to take over this many times is left to the others.</summary>
+        public const int MaxTakeovers = 3;
+
+        /// <summary>
+        /// A car whose handoff could not be applied. The host, which has nobody to give it back to,
+        /// simulates it as it stands here; a guest gives it back (false).
+        /// </summary>
+        private bool TakeAsItStands(CarRecord rec, CarState s)
+        {
+            bool host = PlayerId == HostSession.HostId;
+            try
+            {
+                if (host)
+                {
+                    Controls.Start(world, rec.NetId);
+                }
+                else
+                {
+                    world.SetSimulated(rec.NetId, false);
+                }
+            }
+            catch (Exception e)
+            {
+                log.Warn($"car {rec.NetId}: nor simulated as it stands: {e}");
+            }
+            if (host)
+            {
+                try
+                {
+                    // Its levers, who holds them and whose inputs they include, all the same.
+                    Controls.TakeHandoff(s);
+                }
+                catch (Exception e)
+                {
+                    log.Warn($"car {rec.NetId}: nor its controls taken: {e.Message}");
+                }
+                return true;
+            }
+            rec.Simulated = false;
+            Controls.OwnerChanged(rec.NetId, HostSession.HostId, lost: true);
+            takeoverFailures.TryGetValue(rec.NetId, out int failed);
+            takeoverFailures[rec.NetId] = ++failed;
+            // Its spawn comes again and says it is here after all, unless it keeps failing.
+            if (failed < MaxTakeovers)
+            {
+                lacking.Add(rec.NetId);
+            }
+            return false;
+        }
+
         private void OnSnapshot(Snapshot m)
         {
+            if (m.Sender != PlayerId)
+            {
+                followDelay.Heard(m.Sender, hostNow - m.HostTime, hostNow);
+            }
             foreach (var s in m.States)
             {
                 if (cars.TryGetValue(s.NetId, out var rec) && !rec.Simulated && s.Epoch == rec.Epoch)

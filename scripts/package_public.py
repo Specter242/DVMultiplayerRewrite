@@ -43,8 +43,11 @@ def package(build, out):
                 marker in data for marker in (b"TestDriver", b"TestConfig", b"ModTestContext",
                                               b"DvMp.ApiProbe", b"TestIgnoreRerails", b"LoadShovelForTest", b"/home/"))):
             raise ValueError(f"Invalid or development DLL in {name}")
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / filename
+    write_archive(out / filename, payload)
+
+
+def write_archive(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp")
     with ZipFile(temp, "w") as archive:
         for name, data in sorted(payload.items()):
@@ -56,7 +59,7 @@ def package(build, out):
             raise ValueError("Archive verification failed")
     temp.replace(path)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    path.with_suffix(".zip.sha256").write_text(f"{digest}  {filename}\n")
+    path.with_suffix(".zip.sha256").write_text(f"{digest}  {path.name}\n")
     print(digest, path)
 
 

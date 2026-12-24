@@ -4,7 +4,7 @@
     <TargetFramework>net48</TargetFramework>
     <AssemblyName>DvMp</AssemblyName>
     <RootNamespace>DvMp</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <DefineConstants Condition="'$(PublicRelease)' == 'true'">$(DefineConstants);PUBLIC_RELEASE</DefineConstants>
   </PropertyGroup>
 

@@ -2,11 +2,11 @@
 
 Work a freight job together, switch a yard from both ends, or take turns driving the same locomotive. The host runs the railroad and saves the shared career.
 
-**Public beta 0.1.0.** Start with a copy of your career and play with people you trust. Joining transfers a copy of the world to the guest. Keep a backup of the entire session before hosting.
+**Public beta 0.2.0.** Start with a copy of your career and play with people you trust. Joining transfers a copy of the world to the guest. Keep a backup of the entire session before hosting.
 
 ## Install
 
-1. Everyone needs the same game build, [Multiplayer Rewrite ZIP](https://github.com/Specter242/DVMultiplayerRewrite/releases/download/v0.1.0/DvMp-0.1.0.zip) and matching gameplay mods. Install Unity Mod Manager for Derail Valley.
+1. Everyone needs the same game build and the same Multiplayer Rewrite version; 0.2.0 and 0.1.0 cannot join each other. Get the [Multiplayer Rewrite ZIP](https://github.com/Specter242/DVMultiplayerRewrite/releases/download/v0.2.0/DvMp-0.2.0.zip) and matching gameplay mods. Install Unity Mod Manager for Derail Valley.
 2. Close the game. Move the original Multiplayer mod and its add-ons out of the Mods folder. Back up any earlier DvMp folders before replacing them.
 3. Extract the ZIP into **Derail Valley/Mods**. Check that **0DvMpPreload** and **DvMp** each sit directly inside Mods and are enabled in Unity Mod Manager.
 
