@@ -15,7 +15,7 @@ namespace DvMp
 {
     public static class Main
     {
-        public const string Version = "0.2.0";
+        public const string Version = "0.2.1";
 
         public static UnityModManager.ModEntry Mod { get; private set; }
 

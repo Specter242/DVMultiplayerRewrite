@@ -7,39 +7,12 @@ using DV.Utils;
 using DvMp.Core.Geometry;
 using DvMp.Core.Session;
 using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using UnityEngine;
 
 namespace DvMp
 {
-    public sealed class GamePlaces
+    public sealed partial class GamePlaces
     {
-        public sealed class Place
-        {
-            /// <summary>The car ridden (GUID), or null on foot.</summary>
-            public string Car;
-
-            /// <summary>Eye position in the car's frame (riders).</summary>
-            public float LX, LY, LZ;
-
-            /// <summary>Absolute eye position (always).</summary>
-            public float X, Y, Z;
-
-            /// <summary>Heading, degrees, in the car's frame for riders.</summary>
-            public float Yaw;
-
-            public string Name;
-            public DateTime Left;
-
-            /// <summary>False for a record that only keeps an inventory (the player has not left yet).</summary>
-            public bool HasPlace;
-
-            public List<StashedItem> Inventory;
-
-            /// <summary>The prefabs of every item this player has had in it: a starting gift is given once.</summary>
-            public List<string> Had;
-        }
-
         /// <summary>A new player stands this far to the host's right (m).</summary>
         public const float BesideHost = 0.8f;
 
@@ -54,35 +27,20 @@ namespace DvMp
             this.world = world;
             this.players = players;
             this.save = save ?? throw new InvalidOperationException("No world save for guest inventories.");
-            var embedded = save.GetJsonObject()[SaveKey];
-            // A legacy file is per session, shared by all its saves. Never update it or
-            // consult it for a world that already has its own records (even an empty set).
-            string json;
-            if (embedded != null)
+            byKey = ReadRecords(save.GetJsonObject()[SaveKey], ReadLegacy);
+        }
+
+        private static string ReadLegacy()
+        {
+            string path = LegacyFile();
+            try
             {
-                if (embedded.Type != JTokenType.String)
-                {
-                    throw new InvalidDataException("Invalid DvMp player data in the world save.");
-                }
-                json = (string)embedded;
+                string json = File.ReadAllText(path);
+                Main.Log.Info($"Importing guest records from {path}");
+                return json;
             }
-            else
-            {
-                string path = LegacyFile();
-                try
-                {
-                    json = File.ReadAllText(path);
-                    Main.Log.Info($"Importing guest records from {path}");
-                }
-                catch (FileNotFoundException) { json = "{}"; }
-                catch (DirectoryNotFoundException) { json = "{}"; }
-            }
-            byKey = JsonConvert.DeserializeObject<Dictionary<string, Place>>(json);
-            if (byKey == null || byKey.Values.Any(p => p == null ||
-                p.Inventory?.Any(item => item == null || string.IsNullOrEmpty(item.Key) || string.IsNullOrEmpty(item.Prefab)) == true))
-            {
-                throw new InvalidDataException("Invalid DvMp player records.");
-            }
+            catch (FileNotFoundException) { return "{}"; }
+            catch (DirectoryNotFoundException) { return "{}"; }
         }
 
         internal static string LegacyFile()

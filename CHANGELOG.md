@@ -1,4 +1,10 @@
-# Multiplayer Rewrite 0.2.0 for Derail Valley
+# Multiplayer Rewrite 0.2.1 for Derail Valley
+
+Fixed a problem that prevented hosting some saved careers. Multiplayer Rewrite now reads both formats of saved guest data and keeps each guest's position and inventory.
+
+Back up your career before hosting. Update the host and all guests to 0.2.1 together.
+
+## 0.2.0
 
 - Taking over a locomotive keeps its engine as it was: engine speed, traction, steam and cylinder heat all carry over.
 - Every press counts. Quick horn and whistle taps reach the driver, and controls moved while a train changes hands apply in the order they were made.
