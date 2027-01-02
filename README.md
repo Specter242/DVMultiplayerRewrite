@@ -2,11 +2,11 @@
 
 Work a freight job together, switch a yard from both ends, or take turns driving the same locomotive. The host runs the railroad and saves the shared career.
 
-**Public beta 0.2.1.** Start with a copy of your career and play with people you trust. Joining transfers a copy of the world to the guest. Keep a backup of the entire session before hosting.
+**Public beta 0.2.2.** Start with a copy of your career and play with people you trust. Joining transfers a copy of the world to the guest. Keep a backup of the entire session before hosting.
 
 ## Install
 
-1. Everyone needs the same game build and the same Multiplayer Rewrite version. Update the host and all guests together. Get the [Multiplayer Rewrite ZIP](https://github.com/Specter242/DVMultiplayerRewrite/releases/download/v0.2.1/DvMp-0.2.1.zip) and matching gameplay mods. Install Unity Mod Manager for Derail Valley.
+1. Everyone needs the same game build and the same Multiplayer Rewrite version. Update the host and all guests together. Get the [Multiplayer Rewrite ZIP](https://github.com/Specter242/DVMultiplayerRewrite/releases/download/v0.2.2/DvMp-0.2.2.zip) and matching gameplay mods. Install Unity Mod Manager for Derail Valley.
 2. Close the game. Move the original Multiplayer mod and its add-ons out of the Mods folder. Back up any earlier DvMp folders before replacing them.
 3. Extract the ZIP into **Derail Valley/Mods**. Check that **0DvMpPreload** and **DvMp** each sit directly inside Mods and are enabled in Unity Mod Manager.
 
@@ -21,6 +21,10 @@ Direct connections have no Steam identity check. Keep them on a trusted private 
 ## Murphy Branch
 
 For a shared Murphy career, install [Murphy Branch](https://www.nexusmods.com/derailvalley/mods/1947) Sylva 6.3 or later on every machine. Use the Mapify version bundled with the map. The host selects the Murphy career and guests join from the main menu. Multiplayer Rewrite also works on the base map.
+
+## Zeibach's Couplers
+
+The original mod expects the host to handle every coupling. For shared sessions, install [Zeibach's Couplers 2.4.2](https://www.nexusmods.com/derailvalley/mods/368) and extract the [compatibility patch](https://github.com/Specter242/DVMultiplayerRewrite/releases/download/v0.2.2/ZCouplers-2.4.2-dvmp.2.zip) over it on every machine. The patch is unofficial. Its source is in the [dv-zcouplers fork](https://github.com/Specter242/dv-zcouplers/tree/release/dvmp-public).
 
 ## Beta limits
 

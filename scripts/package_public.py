@@ -2,8 +2,10 @@
 """Build and verify the standalone Unity Mod Manager release."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
+import time
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,6 +14,18 @@ FILES = ("Info.json", "DvMp.dll", "DvMp.Api.dll", "DvMp.Core.dll",
          "DvMp.Transport.LiteNet.dll", "LiteNetLib.dll",
          "mpapi/MultiplayerAPI.dll", "mpapi/DvMp.Mpapi.dll")
 NOTICES = ("LICENSE", "NOTICE", "LICENSE-Multiplayer.txt", "LICENSE-LiteNetLib.txt")
+
+
+def build_time():
+    """The ZIP date for this build. Set SOURCE_DATE_EPOCH to reproduce an archive.
+
+    Unity Mod Manager names its cached copy of a mod's DLL by file date alone.
+    Two releases with the same date leave players running the older DLL.
+    """
+    when = time.gmtime(int(os.environ.get("SOURCE_DATE_EPOCH") or time.time()))[:6]
+    if when[0] < 2027:
+        raise ValueError("Release files need a current date")
+    return when
 
 
 def package(build, out):
@@ -43,15 +57,15 @@ def package(build, out):
                 marker in data for marker in (b"TestDriver", b"TestConfig", b"ModTestContext",
                                               b"DvMp.ApiProbe", b"TestIgnoreRerails", b"LoadShovelForTest", b"/home/"))):
             raise ValueError(f"Invalid or development DLL in {name}")
-    write_archive(out / filename, payload)
+    write_archive(out / filename, payload, build_time())
 
 
-def write_archive(path, payload):
+def write_archive(path, payload, when):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp")
     with ZipFile(temp, "w") as archive:
         for name, data in sorted(payload.items()):
-            entry = ZipInfo(name)
+            entry = ZipInfo(name, when)
             entry.external_attr = 0o100644 << 16
             archive.writestr(entry, data, compress_type=ZIP_DEFLATED)
     with ZipFile(temp) as archive:

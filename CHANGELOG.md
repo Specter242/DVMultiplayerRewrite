@@ -1,4 +1,14 @@
-# Multiplayer Rewrite 0.2.1 for Derail Valley
+# Multiplayer Rewrite 0.2.2 for Derail Valley
+
+Fixed a hang right after joining with Zeibach's Couplers installed. Other mods that send train data between players, such as Passenger Jobs, could cause the same hang.
+
+Fixed updates that kept running the previous version. If you extracted 0.2.1 over an older install, your game may still be running 0.2.0. Installing 0.2.2 fixes this.
+
+Added a separate patch for Zeibach's Couplers 2.4.2. Whoever controls a train now handles its coupling and uncoupling, including when a guest drives. Install it over Couplers 2.4.2. Everyone in the session needs the same Couplers build.
+
+Back up your career before hosting. Update the host and all guests to 0.2.2 together.
+
+## 0.2.1
 
 Fixed a problem that prevented hosting some saved careers. Multiplayer Rewrite now reads both formats of saved guest data and keeps each guest's position and inventory.
 

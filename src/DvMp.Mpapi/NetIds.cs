@@ -49,7 +49,8 @@ namespace DvMp.Mpapi
             return false;
         }
 
-        public bool TryGetObject<T>(ushort netId, out T obj) where T : class => TryGetObject(netId, out obj);
+        // The cast matters: without it this overload calls itself until the stack overflows.
+        public bool TryGetObject<T>(ushort netId, out T obj) where T : class => TryGetObject((uint)netId, out obj);
 
         public bool TryGetNetId<T>(T obj, out uint netId) where T : class
         {
